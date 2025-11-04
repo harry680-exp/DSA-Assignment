@@ -1,0 +1,62 @@
+{
+  "meta": {
+    "id": "small_city_map_1",
+    "nodes": 5,
+    "description": "Small Mumbai style region test map"
+  },
+  "nodes": [
+    { "id": 0, "lat": 19.0701, "lon": 72.8701, "pois": ["Restaurant"] },
+    { "id": 1, "lat": 19.0705, "lon": 72.8690, "pois": ["Hospital"] },
+    { "id": 2, "lat": 19.0710, "lon": 72.8685, "pois": ["Cafe"] },
+    { "id": 3, "lat": 19.0720, "lon": 72.8695, "pois": [] },
+    { "id": 4, "lat": 19.0725, "lon": 72.8710, "pois": ["Restaurant","Mall"] }
+  ],
+  "edges": [
+    {
+      "id": 1001,
+      "u": 0,
+      "v": 1,
+      "length": 120.0,
+      "average_time": 6.0,
+      "speed_profile": [40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40],
+      "oneway": false,
+      "road_type": "primary"
+    },
+    {
+      "id": 1002,
+      "u": 1,
+      "v": 2,
+      "length": 90.0,
+      "average_time": 5.0,
+      "oneway": false,
+      "road_type": "secondary"
+    },
+    {
+      "id": 1003,
+      "u": 2,
+      "v": 3,
+      "length": 150.0,
+      "average_time": 8.0,
+      "oneway": false,
+      "road_type": "tertiary"
+    },
+    {
+      "id": 1004,
+      "u": 3,
+      "v": 4,
+      "length": 110.0,
+      "average_time": 7.0,
+      "oneway": false,
+      "road_type": "primary"
+    },
+    {
+      "id": 1005,
+      "u": 0,
+      "v": 4,
+      "length": 200.0,
+      "average_time": 10.0,
+      "oneway": false,
+      "road_type": "expressway"
+    }
+  ]
+}
