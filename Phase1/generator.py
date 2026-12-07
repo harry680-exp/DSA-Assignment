@@ -26,12 +26,23 @@ DEFAULT_POIS: Tuple[str, ...] = (
     "Pharmacy",
 )
 DEFAULT_ROAD_TYPES: Tuple[str, ...] = (
-    "residential",
+    "local",
     "primary",
     "secondary",
     "tertiary",
     "expressway",
 )
+
+# Typical free-flow speeds (m/s) per road type, used to derive travel times.
+ROAD_TYPE_SPEED = {
+    "local": 8.0,
+    "tertiary": 10.0,
+    "secondary": 12.5,
+    "primary": 15.0,
+    "expressway": 22.0,
+}
+
+SLOTS_PER_DAY = 96  # 15-minute slots, as in the project spec
 
 
 def parse_args() -> argparse.Namespace:
@@ -99,9 +110,16 @@ def parse_args() -> argparse.Namespace:
         help="Road types to sample from. Defaults to {default}.",
     )
     parser.add_argument(
+        "--layout",
+        choices=["geometric", "random"],
+        default="geometric",
+        help="geometric: roads join nearby places, like a real map (default). "
+             "random: roads join random pairs of places.",
+    )
+    parser.add_argument(
         "--speed-profile",
         action="store_true",
-        help="Include a 24 element hourly speed profile per edge.",
+        help="Include a 96-slot (15-minute) speed profile per edge, with rush-hour slow-downs.",
     )
     return parser.parse_args()
 
@@ -166,20 +184,21 @@ def generate_edges(
     rng: random.Random,
 ) -> List[dict]:
     road_types = list(dict.fromkeys(road_types)) or list(DEFAULT_ROAD_TYPES)
+    node_map = {node["id"]: node for node in nodes}
     adjacency = {node["id"]: set() for node in nodes}
     edges: List[dict] = []
     next_edge_id = 1_000
 
-    # Build a random spanning tree first to guarantee connectivity.
-    remaining = set(node["id"] for node in nodes)
-    current = remaining.pop()
-    connected = {current}
-    while remaining:
-        neighbor = rng.choice(tuple(remaining))
-        target = rng.choice(tuple(connected))
+    # Build a random spanning tree first to guarantee connectivity: visit the
+    # nodes in random order and join each one to a node visited before it.
+    order = [node["id"] for node in nodes]
+    rng.shuffle(order)
+    for idx in range(1, len(order)):
+        neighbor = order[idx]
+        target = order[rng.randrange(idx)]
         edges.append(
             build_edge(
-                nodes,
+                node_map,
                 next_edge_id,
                 target,
                 neighbor,
@@ -190,8 +209,6 @@ def generate_edges(
         )
         adjacency[target].add(neighbor)
         adjacency[neighbor].add(target)
-        connected.add(neighbor)
-        remaining.remove(neighbor)
         next_edge_id += 1
 
     # Add extra edges until we reach the target count.
@@ -201,7 +218,7 @@ def generate_edges(
         if v in adjacency[u]:
             continue
         edges.append(
-            build_edge(nodes, next_edge_id, u, v, road_types, include_speed_profile, rng)
+            build_edge(node_map, next_edge_id, u, v, road_types, include_speed_profile, rng)
         )
         adjacency[u].add(v)
         adjacency[v].add(u)
@@ -210,8 +227,102 @@ def generate_edges(
     return edges
 
 
-def build_edge(
+def rush_hour_factor(slot: int) -> float:
+    """Speed multiplier for a 15-minute slot: slow at 9:00 and 18:30, fast at night."""
+    hour = slot / 4.0
+    morning = math.exp(-((hour - 9.0) ** 2) / 2.0)
+    evening = math.exp(-((hour - 18.5) ** 2) / 2.5)
+    return 1.15 - 0.55 * max(morning, evening)
+
+
+class SpatialGrid:
+    """Uniform grid over the map for fast nearest-node lookups."""
+
+    def __init__(self, nodes: List[dict], cells_per_side: int) -> None:
+        self.n = max(1, cells_per_side)
+        self.min_lat = min(nd["lat"] for nd in nodes)
+        self.min_lon = min(nd["lon"] for nd in nodes)
+        self.dlat = (max(nd["lat"] for nd in nodes) - self.min_lat) / self.n or 1e-9
+        self.dlon = (max(nd["lon"] for nd in nodes) - self.min_lon) / self.n or 1e-9
+        self.cells: dict = {}
+        self.pos = {nd["id"]: (nd["lat"], nd["lon"]) for nd in nodes}
+
+    def cell(self, lat: float, lon: float) -> Tuple[int, int]:
+        return (min(self.n - 1, int((lat - self.min_lat) / self.dlat)),
+                min(self.n - 1, int((lon - self.min_lon) / self.dlon)))
+
+    def add(self, node_id: int) -> None:
+        self.cells.setdefault(self.cell(*self.pos[node_id]), []).append(node_id)
+
+    def nearest(self, node_id: int, count: int, exclude: set) -> List[int]:
+        """Up to `count` nearest stored nodes, searching outward ring by ring."""
+        lat, lon = self.pos[node_id]
+        ci, cj = self.cell(lat, lon)
+        found: List[Tuple[float, int]] = []
+        for ring in range(self.n + 1):
+            for i in range(ci - ring, ci + ring + 1):
+                for j in range(cj - ring, cj + ring + 1):
+                    if max(abs(i - ci), abs(j - cj)) != ring:
+                        continue
+                    for other in self.cells.get((i, j), ()):
+                        if other != node_id and other not in exclude:
+                            olat, olon = self.pos[other]
+                            found.append(((olat - lat) ** 2 + (olon - lon) ** 2, other))
+            # Anything beyond the next ring is farther than what we have.
+            if len(found) >= count and ring >= 1:
+                break
+        found.sort()
+        return [nid for _, nid in found[:count]]
+
+
+def generate_geometric_edges(
     nodes: List[dict],
+    edge_count: int,
+    road_types: Iterable[str],
+    include_speed_profile: bool,
+    rng: random.Random,
+) -> List[dict]:
+    """Road-like network: every road joins nearby places.
+
+    A spanning tree is grown by adding the nodes in random order, each joined
+    to its nearest already-placed node. Extra roads then join random nodes to
+    one of their few nearest neighbours, which creates the loops and
+    alternative routes of a real street map.
+    """
+    road_types = list(dict.fromkeys(road_types)) or list(DEFAULT_ROAD_TYPES)
+    node_map = {node["id"]: node for node in nodes}
+    grid = SpatialGrid(nodes, int(math.sqrt(len(nodes) / 2)) + 1)
+    adjacency = {node["id"]: set() for node in nodes}
+    edges: List[dict] = []
+    next_edge_id = 1_000
+
+    def connect(u: int, v: int) -> None:
+        nonlocal next_edge_id
+        edges.append(build_edge(node_map, next_edge_id, u, v, road_types, include_speed_profile, rng))
+        adjacency[u].add(v)
+        adjacency[v].add(u)
+        next_edge_id += 1
+
+    order = [node["id"] for node in nodes]
+    rng.shuffle(order)
+    grid.add(order[0])
+    for nid in order[1:]:
+        connect(grid.nearest(nid, 1, set())[0], nid)
+        grid.add(nid)
+
+    ids = [node["id"] for node in nodes]
+    attempts = 0
+    while len(edges) < edge_count and attempts < 20 * edge_count:
+        attempts += 1
+        u = rng.choice(ids)
+        options = grid.nearest(u, 6, adjacency[u])
+        if options:
+            connect(u, rng.choice(options))
+    return edges
+
+
+def build_edge(
+    node_map: dict,
     edge_id: int,
     u: int,
     v: int,
@@ -219,12 +330,12 @@ def build_edge(
     include_speed_profile: bool,
     rng: random.Random,
 ) -> dict:
-    node_map = {node["id"]: node for node in nodes}
     node_u = node_map[u]
     node_v = node_map[v]
     length = max(50.0, haversine_meters(node_u["lat"], node_u["lon"], node_v["lat"], node_v["lon"]))
-    base_speed = rng.uniform(20.0, 70.0)  # km/h
-    average_time = (length / 1000.0) / base_speed * 60.0  # minutes
+    road_type = rng.choice(road_types)
+    base_speed = ROAD_TYPE_SPEED.get(road_type, 10.0) * rng.uniform(0.8, 1.2)  # m/s
+    average_time = length / base_speed  # seconds
     edge = {
         "id": edge_id,
         "u": u,
@@ -232,13 +343,14 @@ def build_edge(
         "length": round(length, 2),
         "average_time": round(average_time, 2),
         "oneway": bool(rng.random() < 0.2),
-        "road_type": rng.choice(road_types),
+        "road_type": road_type,
     }
     if include_speed_profile:
-        # Mild daily variability around the base speed.
-        multipliers = [rng.uniform(0.6, 1.2) for _ in range(24)]
-        speeds = [int(max(10.0, base_speed * m)) for m in multipliers]
-        edge["speed_profile"] = speeds
+        # Rush-hour shape plus a little noise per slot, in m/s.
+        edge["speed_profile"] = [
+            round(max(2.0, base_speed * rush_hour_factor(s) * rng.uniform(0.9, 1.1)), 2)
+            for s in range(SLOTS_PER_DAY)
+        ]
     return edge
 
 
@@ -254,7 +366,8 @@ def main() -> None:
     edge_count = ensure_edge_limits(node_count, args.edges)
 
     nodes = generate_nodes(node_count, lat_bounds, lon_bounds, args.pois, args.max_pois_per_node, rng)
-    edges = generate_edges(nodes, edge_count, args.road_types, args.speed_profile, rng)
+    make_edges = generate_geometric_edges if args.layout == "geometric" else generate_edges
+    edges = make_edges(nodes, edge_count, args.road_types, args.speed_profile, rng)
 
     graph_id = args.graph_id or f"synthetic_{node_count}_{args.seed or rng.randrange(10_000)}"
     graph = {

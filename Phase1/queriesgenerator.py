@@ -1,4 +1,9 @@
-"""Utility to generate synthetic query workloads for the Phase 1 graph API."""
+"""Generate a Phase 1 query workload in the project's JSON format.
+
+The workload mixes road closures, edge edits (including reopening closed
+roads), shortest-path queries by distance and by time with random
+constraints, and KNN queries with both metrics.
+"""
 
 from __future__ import annotations
 
@@ -6,161 +11,108 @@ import argparse
 import json
 import random
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Sequence
+from typing import Any, Dict, List
 
 
 def parse_args() -> argparse.Namespace:
-	parser = argparse.ArgumentParser(description="Generate a JSON query workload.")
-	parser.add_argument(
-		"--graph", type=Path, default=Path("Phase1/input/graph.json"), help="Source graph JSON file."
-	)
-	parser.add_argument(
-		"--output", type=Path, default=Path("Phase1/input/queries.json"), help="Destination JSON file."
-	)
-	parser.add_argument("--shortest-path", type=int, default=5, help="Number of shortest_path queries to emit.")
-	parser.add_argument("--remove-edge", type=int, default=2, help="Number of removeEdge queries to emit.")
-	parser.add_argument("--modify-edge", type=int, default=2, help="Number of modifyEdge queries to emit.")
-	parser.add_argument("--knn", type=int, default=3, help="Number of kNN queries to emit.")
-	parser.add_argument("--max-k", type=int, default=5, help="Upper bound for k in kNN queries.")
-	parser.add_argument("--seed", type=int, default=None, help="Random seed for reproducibility.")
-	return parser.parse_args()
+    parser = argparse.ArgumentParser(description="Generate a Phase 1 query workload.")
+    parser.add_argument("--graph", type=Path, required=True, help="Graph JSON the queries refer to.")
+    parser.add_argument("--output", type=Path, default=Path("queries.json"), help="Destination JSON file.")
+    parser.add_argument("--shortest-path", type=int, default=20, help="Number of shortest_path queries.")
+    parser.add_argument("--remove-edge", type=int, default=5, help="Number of remove_edge events.")
+    parser.add_argument("--modify-edge", type=int, default=5, help="Number of modify_edge events.")
+    parser.add_argument("--knn", type=int, default=10, help="Number of knn queries.")
+    parser.add_argument("--max-k", type=int, default=5, help="Upper bound for k in knn queries.")
+    parser.add_argument("--constraint-rate", type=float, default=0.3,
+                        help="Share of shortest_path queries that carry constraints.")
+    parser.add_argument("--seed", type=int, default=None, help="Random seed for reproducibility.")
+    return parser.parse_args()
 
 
-def load_graph(graph_path: Path) -> Dict[str, Any]:
-	with graph_path.open("r", encoding="utf-8") as fh:
-		return json.load(fh)
+def make_events(graph: Dict[str, Any], args: argparse.Namespace, rng: random.Random) -> List[dict]:
+    nodes = graph["nodes"]
+    node_ids = [n["id"] for n in nodes]
+    edges = graph["edges"]
+    pois = sorted({p for n in nodes for p in n.get("pois", [])}) or ["Restaurant"]
+    road_types = sorted({e.get("road_type", "local") for e in edges})
+    lats = [n["lat"] for n in nodes]
+    lons = [n["lon"] for n in nodes]
 
+    events: List[dict] = []
+    removed: List[int] = []
+    next_id = 1
 
-def node_ids(graph: Dict[str, Any]) -> List[int]:
-	return [int(node["id"]) for node in graph.get("nodes", [])]
+    def shortest_path() -> dict:
+        nonlocal next_id
+        ev = {
+            "type": "shortest_path",
+            "id": next_id,
+            "source": rng.choice(node_ids),
+            "target": rng.choice(node_ids),
+            "mode": rng.choice(["distance", "time"]),
+        }
+        if ev["mode"] == "time" and rng.random() < 0.5:
+            ev["departure_time"] = rng.randrange(0, 86400, 900)
+        if rng.random() < args.constraint_rate:
+            forbidden = [n for n in rng.sample(node_ids, min(3, len(node_ids)))
+                         if n not in (ev["source"], ev["target"])]
+            ev["constraints"] = {
+                "forbidden_nodes": forbidden,
+                "forbidden_road_types": rng.sample(road_types, min(1, len(road_types))),
+            }
+        next_id += 1
+        return ev
 
+    def knn() -> dict:
+        nonlocal next_id
+        ev = {
+            "type": "knn",
+            "id": next_id,
+            "poi": rng.choice(pois),
+            "query_point": {"lat": round(rng.uniform(min(lats), max(lats)), 6),
+                            "lon": round(rng.uniform(min(lons), max(lons)), 6)},
+            "k": rng.randint(1, args.max_k),
+            "metric": rng.choice(["euclidean", "shortest_path"]),
+        }
+        next_id += 1
+        return ev
 
-def edge_ids(graph: Dict[str, Any]) -> List[int]:
-	return [int(edge["id"]) for edge in graph.get("edges", [])]
+    def remove_edge() -> dict:
+        e = rng.choice(edges)
+        removed.append(e["id"])
+        return {"type": "remove_edge", "edge_id": e["id"]}
 
+    def modify_edge() -> dict:
+        # Half the time reopen a closed road, otherwise edit an open one.
+        if removed and rng.random() < 0.5:
+            edge_id = removed.pop(rng.randrange(len(removed)))
+            patch = {} if rng.random() < 0.5 else {"length": round(rng.uniform(50, 3000), 2)}
+            return {"type": "modify_edge", "edge_id": edge_id, "patch": patch}
+        e = rng.choice(edges)
+        patch = {"length": round(e["length"] * rng.uniform(0.7, 1.5), 2),
+                 "average_time": round(e["average_time"] * rng.uniform(0.7, 1.5), 2)}
+        return {"type": "modify_edge", "edge_id": e["id"], "patch": patch}
 
-def collect_pois(graph: Dict[str, Any]) -> List[str]:
-	seen = []
-	for node in graph.get("nodes", []):
-		for poi in node.get("pois", []):
-			if poi not in seen:
-				seen.append(poi)
-	return seen
-
-
-def pick_distinct_pairs(items: Sequence[int], count: int, rng: random.Random) -> List[Sequence[int]]:
-	if len(items) < 2:
-		return []
-	pairs: List[Sequence[int]] = []
-	seen: set[tuple[int, int]] = set()
-	for _ in range(count * 3):
-		u, v = rng.sample(items, 2)
-		pair = (u, v)
-		if pair in seen:
-			continue
-		seen.add(pair)
-		pairs.append(pair)
-		if len(pairs) >= count:
-			break
-	return pairs
-
-
-def random_patch(edge: Dict[str, Any], rng: random.Random) -> Dict[str, Any]:
-	patch: Dict[str, Any] = {}
-	if "length" in edge and rng.random() < 0.7:
-		patch["length"] = round(max(1.0, edge["length"] * rng.uniform(0.7, 1.3)), 2)
-	if "average_time" in edge and rng.random() < 0.7:
-		patch["average_time"] = round(max(0.5, edge["average_time"] * rng.uniform(0.7, 1.4)), 2)
-	if "road_type" in edge and rng.random() < 0.5:
-		candidates = ["residential", "primary", "secondary", "tertiary", "expressway"]
-		patch["road_type"] = rng.choice(candidates)
-	if "oneway" in edge and rng.random() < 0.4:
-		patch["oneway"] = not bool(edge["oneway"])
-	if "speed_profile" in edge and rng.random() < 0.5:
-		base = edge["speed_profile"]
-		if isinstance(base, Iterable):
-			profile = []
-			for value in list(base)[:24]:
-				scaled = float(value) * rng.uniform(0.6, 1.3)
-				profile.append(round(max(5.0, scaled), 2))
-			if profile:
-				patch["speed_profile"] = profile
-	if not patch:
-		patch["length"] = round(max(1.0, edge.get("length", 50.0) * rng.uniform(0.9, 1.1)), 2)
-	return patch
-
-
-def haversine_jitter(value: float, span: float, rng: random.Random) -> float:
-	return value + rng.uniform(-span, span)
-
-
-def build_queries(graph: Dict[str, Any], args: argparse.Namespace, rng: random.Random) -> Dict[str, Any]:
-	nodes = node_ids(graph)
-	edges = graph.get("edges", [])
-	edge_lookup = {int(edge["id"]): edge for edge in edges}
-	poi_labels = collect_pois(graph) or ["Restaurant"]
-
-	queries: List[Dict[str, Any]] = []
-
-	for edge_id in rng.sample(edge_ids(graph), k=min(args.remove_edge, len(edge_lookup))):
-		queries.append({"type": "remove_edge", "edge_id": int(edge_id)})
-
-	for edge_id in rng.sample(edge_ids(graph), k=min(args.modify_edge, len(edge_lookup))):
-		edge = edge_lookup[int(edge_id)]
-		queries.append({"type": "modify_edge", "edge_id": int(edge_id), "patch": random_patch(edge, rng)})
-
-	for source, target in pick_distinct_pairs(nodes, args.shortest_path, rng):
-		queries.append({"type": "shortest_path", "source": int(source), "target": int(target)})
-
-	metrics = ["SHORTEST_PATH", "EUCLIDEAN"]
-	if nodes:
-		original_nodes = {int(node["id"]): node for node in graph.get("nodes", [])}
-	else:
-		original_nodes = {}
-	for _ in range(args.knn):
-		if not nodes:
-			break
-		anchor = original_nodes.get(rng.choice(nodes), {})
-		lat = haversine_jitter(float(anchor.get("lat", 0.0)), 0.002, rng)
-		lon = haversine_jitter(float(anchor.get("lon", 0.0)), 0.002, rng)
-		k_value = max(1, min(args.max_k, rng.randint(1, args.max_k)))
-		queries.append(
-			{
-				"type": "knn",
-				"poi": rng.choice(poi_labels),
-				"coordinate": {"lat": round(lat, 6), "lon": round(lon, 6)},
-				"k": k_value,
-				"metric": rng.choice(metrics),
-			}
-		)
-
-	return {
-		"meta": {
-			"graph_id": graph.get("meta", {}).get("id", "unknown"),
-			"description": "Synthetic query workload",
-			"counts": {
-				"remove_edge": sum(1 for q in queries if q["type"] == "remove_edge"),
-				"modify_edge": sum(1 for q in queries if q["type"] == "modify_edge"),
-				"shortest_path": sum(1 for q in queries if q["type"] == "shortest_path"),
-				"knn": sum(1 for q in queries if q["type"] == "knn"),
-			},
-		},
-		"queries": queries,
-	}
+    pool = ([shortest_path] * args.shortest_path + [knn] * args.knn +
+            [remove_edge] * args.remove_edge + [modify_edge] * args.modify_edge)
+    rng.shuffle(pool)
+    for make in pool:
+        events.append(make())
+    return events
 
 
 def main() -> None:
-	args = parse_args()
-	if args.max_k < 1:
-		raise SystemExit("--max-k must be at least 1")
-	rng = random.Random(args.seed)
-	graph = load_graph(args.graph)
-	payload = build_queries(graph, args, rng)
-	args.output.parent.mkdir(parents=True, exist_ok=True)
-	with args.output.open("w", encoding="utf-8") as fh:
-		json.dump(payload, fh, indent=2)
-	print(f"Wrote {len(payload['queries'])} queries to {args.output}")
+    args = parse_args()
+    rng = random.Random(args.seed)
+    with args.graph.open(encoding="utf-8") as fh:
+        graph = json.load(fh)
+    events = make_events(graph, args, rng)
+    payload = {"meta": {"id": f"qset_{graph['meta'].get('id', 'graph')}_{args.seed}"}, "events": events}
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    with args.output.open("w", encoding="utf-8") as fh:
+        json.dump(payload, fh, indent=2)
+    print(f"Wrote {len(events)} events to {args.output}")
 
 
 if __name__ == "__main__":
-	main()
+    main()

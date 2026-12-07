@@ -1,0 +1,11 @@
+# Build outputs
+phase1
+phase2
+phase3
+*.o
+
+# Generated test data (regenerate with the scripts; the spec asks not to commit large JSON)
+*.json
+!Phase1/graph.json
+
+__pycache__/
