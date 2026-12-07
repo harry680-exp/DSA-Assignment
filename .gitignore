@@ -1,7 +1,11 @@
 # Build outputs
-phase1
-phase2
-phase3
+/phase1
+/phase2
+/phase3
+# Windows drives are case-insensitive: keep the source folders
+!/Phase1/
+!/Phase2/
+!/Phase3/
 *.o
 
 # Generated test data (regenerate with the scripts; the spec asks not to commit large JSON)
